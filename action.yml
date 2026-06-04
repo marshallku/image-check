@@ -1,0 +1,119 @@
+name: image-check
+description: Flag outdated third-party container images across Kubernetes / docker-compose manifests
+author: Marshall Ku
+branding:
+  icon: package
+  color: orange
+
+inputs:
+  path:
+    description: "Directory to scan for `image:` references."
+    required: false
+    default: "."
+  ignore:
+    description: "Newline-separated list of extra image-ref prefixes to skip (added to the first-party defaults)."
+    required: false
+    default: ""
+  fail-on-outdated:
+    description: "Fail the step (exit 1) when any outdated image is found."
+    required: false
+    default: "false"
+  args:
+    description: "Extra raw flags passed through to the image-check binary (escape hatch, e.g. `--jobs 4`)."
+    required: false
+    default: ""
+
+outputs:
+  outdated-count:
+    description: "Number of images with a newer comparable tag available."
+    value: ${{ steps.check.outputs.outdated-count }}
+  major-count:
+    description: "Number of outdated images whose major version changed."
+    value: ${{ steps.check.outputs.major-count }}
+  report:
+    description: "Markdown report body (suitable for an Issue / PR comment)."
+    value: ${{ steps.check.outputs.report }}
+  json-path:
+    description: "Filesystem path to the JSON report."
+    value: ${{ steps.check.outputs.json-path }}
+  report-path:
+    description: "Filesystem path to the Markdown report."
+    value: ${{ steps.check.outputs.report-path }}
+
+runs:
+  using: composite
+  steps:
+    - id: check
+      shell: bash
+      # Inputs are passed via env (not interpolated into the script) to avoid
+      # shell-injection. IC_VERSION is the release whose prebuilt binaries this
+      # action downloads — bump it together with the release tag.
+      env:
+        IC_VERSION: v0.1.0
+        IC_REPO: marshallku/image-check
+        IC_PATH: ${{ inputs.path }}
+        IC_IGNORE: ${{ inputs.ignore }}
+        IC_ARGS: ${{ inputs.args }}
+        IC_FAIL: ${{ inputs.fail-on-outdated }}
+        RUNNER_OS: ${{ runner.os }}
+        RUNNER_ARCH: ${{ runner.arch }}
+      run: |
+        set -euo pipefail
+
+        # Map the runner to the Rust target triple used by release.yml archives.
+        case "${RUNNER_OS}/${RUNNER_ARCH}" in
+          Linux/X64)    target=x86_64-unknown-linux-gnu ;;
+          Linux/ARM64)  target=aarch64-unknown-linux-gnu ;;
+          macOS/X64)    target=x86_64-apple-darwin ;;
+          macOS/ARM64)  target=aarch64-apple-darwin ;;
+          *) echo "::error::unsupported runner ${RUNNER_OS}/${RUNNER_ARCH} (Linux/macOS x64/arm64 only)"; exit 1 ;;
+        esac
+
+        bindir="${RUNNER_TEMP}/image-check-bin"
+        mkdir -p "$bindir"
+        url="https://github.com/${IC_REPO}/releases/download/${IC_VERSION}/image-check-${target}.tar.gz"
+        echo "Downloading ${url}"
+        curl -fsSL --retry 3 "$url" | tar xz -C "$bindir"
+        bin="${bindir}/image-check"
+        chmod +x "$bin"
+
+        # Turn the multiline `ignore` input into repeated --ignore flags.
+        ignore_flags=()
+        while IFS= read -r line; do
+          line="$(printf '%s' "$line" | xargs || true)"
+          [ -n "$line" ] && ignore_flags+=( --ignore "$line" )
+        done <<< "${IC_IGNORE}"
+
+        json="${RUNNER_TEMP}/image-check.json"
+        md="${RUNNER_TEMP}/image-check.md"
+
+        set +e
+        "$bin" "${IC_PATH}" --json-out "$json" --markdown-out "$md" "${ignore_flags[@]}" ${IC_ARGS}
+        code=$?
+        set -e
+        echo "image-check exit code: ${code}"
+        # 0 = all current · 10 = outdated · 20 = registry errors; anything else is a real failure.
+        case "$code" in
+          0|10|20) ;;
+          *) echo "::error::image-check failed with exit code ${code}"; exit "$code" ;;
+        esac
+
+        outdated=$(jq '[.[] | select(.outdated)] | length' "$json")
+        major=$(jq '[.[] | select(.outdated and .bump == "major")] | length' "$json")
+
+        {
+          echo "outdated-count=${outdated}"
+          echo "major-count=${major}"
+          echo "json-path=${json}"
+          echo "report-path=${md}"
+          echo "report<<__IMAGE_CHECK_EOF__"
+          cat "$md"
+          echo "__IMAGE_CHECK_EOF__"
+        } >> "$GITHUB_OUTPUT"
+
+        cat "$md" >> "$GITHUB_STEP_SUMMARY"
+
+        if [ "${IC_FAIL}" = "true" ] && [ "$outdated" -gt 0 ]; then
+          echo "::error::${outdated} outdated image(s) found"
+          exit 1
+        fi

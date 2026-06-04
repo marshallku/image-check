@@ -1,0 +1,5 @@
+services:
+  influx:
+    image: influxdb:2.7.11-alpine
+  mongo:
+    image: mongo:8.2.3
