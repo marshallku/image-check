@@ -88,6 +88,7 @@ jobs:
 |---|---|
 | `outdated-count` | Images with a newer comparable tag |
 | `major-count` | Of those, how many changed major version |
+| `error-count` | Images that could not be checked (registry errors) |
 | `report` | Markdown report body |
 | `json-path` / `report-path` | Paths to the JSON / Markdown reports on disk |
 

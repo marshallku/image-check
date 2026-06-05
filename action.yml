@@ -30,6 +30,9 @@ outputs:
   major-count:
     description: "Number of outdated images whose major version changed."
     value: ${{ steps.check.outputs.major-count }}
+  error-count:
+    description: "Number of images that could not be checked (registry errors)."
+    value: ${{ steps.check.outputs.error-count }}
   report:
     description: "Markdown report body (suitable for an Issue / PR comment)."
     value: ${{ steps.check.outputs.report }}
@@ -100,10 +103,12 @@ runs:
 
         outdated=$(jq '[.[] | select(.outdated)] | length' "$json")
         major=$(jq '[.[] | select(.outdated and .bump == "major")] | length' "$json")
+        errors=$(jq '[.[] | select(.error != null)] | length' "$json")
 
         {
           echo "outdated-count=${outdated}"
           echo "major-count=${major}"
+          echo "error-count=${errors}"
           echo "json-path=${json}"
           echo "report-path=${md}"
           echo "report<<__IMAGE_CHECK_EOF__"
