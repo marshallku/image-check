@@ -6,7 +6,9 @@ name: release
 
 on:
   push:
-    tags: ["v*"]
+    # Full version tags only — NOT the floating major tag (e.g. v1), which is
+    # force-moved on every release and would otherwise re-trigger this build.
+    tags: ["v*.*.*"]
 
 permissions:
   contents: write
