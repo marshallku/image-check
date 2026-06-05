@@ -1,0 +1,42 @@
+name: dogfood
+
+# Run the published action against this repo's own fixtures, end-to-end
+# (download released binary -> scan -> outputs). Proves marshallku/image-check@v1
+# actually works as consumers experience it. The report lands in the job summary.
+
+on:
+  workflow_dispatch:
+  schedule:
+    # Weekly — catches regressions if a registry changes behavior.
+    - cron: "0 6 * * 1"
+
+permissions:
+  contents: read
+
+jobs:
+  self-check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - id: ic
+        uses: marshallku/image-check@v1
+        with:
+          path: tests/fixtures
+
+      - name: Assert the action behaved
+        env:
+          OUTDATED: ${{ steps.ic.outputs.outdated-count }}
+          MAJOR: ${{ steps.ic.outputs.major-count }}
+          ERRORS: ${{ steps.ic.outputs.error-count }}
+        run: |
+          echo "outdated=$OUTDATED major=$MAJOR errors=$ERRORS"
+          # Registries must be reachable...
+          if [ "$ERRORS" != "0" ]; then
+            echo "::error::image-check reported $ERRORS registry error(s)"; exit 1
+          fi
+          # ...and the intentionally-pinned-old fixtures must show as outdated.
+          if [ "${OUTDATED:-0}" -lt 1 ]; then
+            echo "::error::expected outdated fixtures, got $OUTDATED"; exit 1
+          fi
+          echo "✅ action works: $OUTDATED outdated ($MAJOR major) across the fixtures"
