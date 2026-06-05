@@ -49,7 +49,7 @@ runs:
       # shell-injection. IC_VERSION is the release whose prebuilt binaries this
       # action downloads — bump it together with the release tag.
       env:
-        IC_VERSION: v0.1.0
+        IC_VERSION: v1.0.0
         IC_REPO: marshallku/image-check
         IC_PATH: ${{ inputs.path }}
         IC_IGNORE: ${{ inputs.ignore }}
