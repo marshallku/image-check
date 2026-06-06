@@ -22,6 +22,26 @@ inputs:
     description: "Extra raw flags passed through to the image-check binary (escape hatch, e.g. `--jobs 4`)."
     required: false
     default: ""
+  mode:
+    description: "`report` (default; just produce outputs) or `pr` (open/update one bump PR per outdated image)."
+    required: false
+    default: "report"
+  base:
+    description: "Base branch for PRs (default: the branch the workflow runs on)."
+    required: false
+    default: ""
+  token:
+    description: "Token for git push + PR operations (pr mode). The default GITHUB_TOKEN works, but PRs it opens will NOT trigger other workflows — use a PAT or GitHub App token if you need CI to run on the bump PRs."
+    required: false
+    default: ${{ github.token }}
+  max-prs:
+    description: "Cap on NEW PRs created per run (0 = unlimited). Existing PRs are always updated."
+    required: false
+    default: "0"
+  pr-label:
+    description: "Label applied to PRs this action opens, and used to find stale ones to close."
+    required: false
+    default: "image-check"
 
 outputs:
   outdated-count:
@@ -42,6 +62,15 @@ outputs:
   report-path:
     description: "Filesystem path to the Markdown report."
     value: ${{ steps.check.outputs.report-path }}
+  prs-created:
+    description: "Number of bump PRs newly created this run (pr mode)."
+    value: ${{ steps.pr.outputs.created }}
+  prs-updated:
+    description: "Number of existing bump PRs updated this run (pr mode)."
+    value: ${{ steps.pr.outputs.updated }}
+  prs-closed:
+    description: "Number of stale bump PRs closed this run (pr mode)."
+    value: ${{ steps.pr.outputs.closed }}
 
 runs:
   using: composite
@@ -52,7 +81,7 @@ runs:
       # shell-injection. IC_VERSION is the release whose prebuilt binaries this
       # action downloads — bump it together with the release tag.
       env:
-        IC_VERSION: v1.0.1
+        IC_VERSION: v1.1.0
         IC_REPO: marshallku/image-check
         IC_PATH: ${{ inputs.path }}
         IC_IGNORE: ${{ inputs.ignore }}
@@ -122,3 +151,117 @@ runs:
           echo "::error::${outdated} outdated image(s) found"
           exit 1
         fi
+
+    # pr mode: one branch+PR per outdated image, keyed by image-check/<slug>.
+    # Each PR is "base + this one bump" (branch recreated from base every run),
+    # so there is never drift. Existing PRs are updated; PRs whose image is no
+    # longer outdated are closed. Requires `contents: write` + `pull-requests:
+    # write` and (for shallow checkouts) `fetch-depth: 0` in the caller.
+    - id: pr
+      if: ${{ inputs.mode == 'pr' }}
+      shell: bash
+      env:
+        IC_PATH: ${{ inputs.path }}
+        IC_BASE: ${{ inputs.base }}
+        IC_TOKEN: ${{ inputs.token }}
+        IC_MAX_PRS: ${{ inputs.max-prs }}
+        IC_PR_LABEL: ${{ inputs.pr-label }}
+        IC_JSON: ${{ steps.check.outputs.json-path }}
+        GH_TOKEN: ${{ inputs.token }}
+        REPO: ${{ github.repository }}
+        DEFAULT_BASE: ${{ github.ref_name }}
+      run: |
+        set -euo pipefail
+        bin="${RUNNER_TEMP}/image-check-bin/image-check"
+        base="${IC_BASE:-$DEFAULT_BASE}"
+
+        git config user.name "image-check[bot]"
+        git config user.email "image-check[bot]@users.noreply.github.com"
+        git remote set-url origin "https://x-access-token:${IC_TOKEN}@github.com/${REPO}.git"
+        git fetch --no-tags --quiet origin "$base"
+        gh label create "$IC_PR_LABEL" --color FFA500 --description "Automated image bump" --force >/dev/null 2>&1 || true
+
+        created=0; updated=0; closed=0
+        active=()
+
+        while IFS= read -r row; do
+          [ -n "$row" ] || continue
+          image=$(jq -r '.image' <<<"$row")
+          newref=$(jq -r '.latest_ref' <<<"$row")
+          bump=$(jq -r '.bump' <<<"$row")
+          slug=$(jq -r '.slug' <<<"$row")
+          branch="image-check/${slug}"
+          active+=("$branch")
+          repo="${image%:*}"; cur="${image##*:}"; new="${newref##*:}"
+
+          # Start from a pristine base so the branch is exactly "base + one bump".
+          git checkout -q -B "$branch" "origin/${base}"
+          git reset -q --hard "origin/${base}"
+          set +e
+          "$bin" "${IC_PATH:-.}" --replace "$image" "$newref" >/dev/null
+          rc=$?
+          set -e
+          if [ "$rc" = 3 ]; then
+            echo "no manifest match for ${image}; skipping"
+            continue
+          elif [ "$rc" != 0 ]; then
+            echo "::error::--replace failed for ${image} (exit ${rc})"
+            exit "$rc"
+          fi
+          # Stage only tracked-file edits from --replace; ignore any untracked
+          # workspace files left by earlier steps.
+          git add -u
+          git commit -q -m "Bump ${repo} ${cur} -> ${new}" \
+            -m "Updates \`${image}\` to \`${newref}\` (${bump} bump). Opened by image-check."
+
+          # Is an OPEN PR already tracking this branch?
+          pr_open=no
+          gh pr view "$branch" --json state --jq '.state' 2>/dev/null | grep -q '^OPEN$' && pr_open=yes
+          # Does the remote branch already hold this exact tree?
+          tree_match=no
+          if git fetch --no-tags --quiet origin "$branch" 2>/dev/null \
+             && [ "$(git rev-parse "origin/${branch}^{tree}")" = "$(git rev-parse 'HEAD^{tree}')" ]; then
+            tree_match=yes
+          fi
+
+          title="Bump ${repo} ${cur} → ${new}"
+          body=$(printf 'Bumps `%s` from `%s` to `%s` (**%s** bump).\n\nDetected by [image-check](https://github.com/marshallku/image-check).' "$repo" "$cur" "$new" "$bump")
+
+          if [ "$pr_open" = yes ]; then
+            if [ "$tree_match" = yes ]; then
+              echo "PR for ${image} already up to date"
+            else
+              git push -q -f origin "$branch"
+              gh pr edit "$branch" --title "$title" --body "$body" >/dev/null
+              updated=$((updated + 1)); echo "updated PR: ${branch}"
+            fi
+          elif [ "$IC_MAX_PRS" != "0" ] && [ "$created" -ge "$IC_MAX_PRS" ]; then
+            echo "max-prs (${IC_MAX_PRS}) reached; skipping new PR for ${image}"
+          else
+            # No open PR — (re)create it. Push only if the branch isn't already current.
+            [ "$tree_match" = yes ] || git push -q -f origin "$branch"
+            gh pr create --base "$base" --head "$branch" --title "$title" --body "$body" --label "$IC_PR_LABEL" >/dev/null
+            created=$((created + 1)); echo "created PR: ${branch}"
+          fi
+        done < <(jq -c '.[] | select(.outdated)' "$IC_JSON")
+
+        # Reconcile: close our PRs whose image is no longer outdated.
+        while IFS= read -r br; do
+          [ -n "$br" ] || continue
+          keep=no
+          for a in "${active[@]:-}"; do [ "$br" = "$a" ] && keep=yes && break; done
+          if [ "$keep" = no ]; then
+            if gh pr close "$br" --comment "No longer outdated — closed by image-check." --delete-branch >/dev/null 2>&1; then
+              closed=$((closed + 1)); echo "closed stale PR: ${br}"
+            else
+              echo "::warning::failed to close stale PR ${br}"
+            fi
+          fi
+        done < <(gh pr list --state open --label "$IC_PR_LABEL" --json headRefName --jq '.[].headRefName' | grep '^image-check/' || true)
+
+        {
+          echo "created=${created}"
+          echo "updated=${updated}"
+          echo "closed=${closed}"
+        } >> "$GITHUB_OUTPUT"
+        echo "PR summary: created=${created} updated=${updated} closed=${closed}"

@@ -81,6 +81,11 @@ jobs:
 | `ignore` | `""` | Newline-separated extra ref prefixes to skip (added to first-party defaults) |
 | `fail-on-outdated` | `false` | Fail the step (exit 1) when any outdated image is found |
 | `args` | `""` | Extra raw flags passed to the binary (e.g. `--jobs 4`) |
+| `mode` | `report` | `report` (just outputs) or `pr` (open/update one bump PR per image) |
+| `base` | _current branch_ | Base branch for PRs (`pr` mode) |
+| `token` | `github.token` | Token for git push + PR ops (`pr` mode) |
+| `max-prs` | `0` | Cap on NEW PRs per run, `0` = unlimited (`pr` mode) |
+| `pr-label` | `image-check` | Label for opened PRs / used to find stale ones |
 
 ### Outputs
 
@@ -91,6 +96,57 @@ jobs:
 | `error-count` | Images that could not be checked (registry errors) |
 | `report` | Markdown report body |
 | `json-path` / `report-path` | Paths to the JSON / Markdown reports on disk |
+| `prs-created` / `prs-updated` / `prs-closed` | PR counts (`pr` mode) |
+
+## Open PRs instead of an Issue (`mode: pr`)
+
+In `pr` mode the action opens **one pull request per outdated image** that bumps
+the tag in your manifests, on a stable branch `image-check/<slug>`:
+
+- **Re-runs update the existing PR** (same branch) — if the latest moves again
+  (`18` → `18.1`) the PR follows; if nothing changed, it's left untouched (no
+  churn).
+- **When an image is no longer outdated** (you merged the PR, or bumped it by
+  hand) the stale PR is **closed and its branch deleted** automatically.
+- Each PR is always "base + this one bump" (branch recreated from base each run),
+  so there are no accumulating diffs or conflicts.
+
+```yaml
+name: image-prs
+on:
+  schedule:
+    - cron: "0 23 * * 0"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  bump:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # needed so the action can branch off base / inspect PR branches
+      - uses: marshallku/image-check@v1
+        with:
+          mode: pr
+          path: .
+          # max-prs: 5            # optional: cap the first-run avalanche, majors first
+          # token: ${{ secrets.IMAGE_CHECK_PAT }}  # see caveat below
+```
+
+**Caveats**
+
+- **CI on the bump PRs**: PRs opened with the default `GITHUB_TOKEN` do **not**
+  trigger other workflows (GitHub's anti-recursion rule). If you want your
+  `on: pull_request` checks to run on these PRs, pass a **PAT or GitHub App
+  token** via `token`.
+- **`fetch-depth: 0`** on `actions/checkout` is recommended so the action can
+  branch off the base and compare existing PR branches.
+- Only `image: repo:tag` style refs are rewritten. Split `repository:` + `tag:`
+  fields (some Helm charts) or Kustomize `newTag:` are **not** bumped.
 
 ## Use as a CLI
 

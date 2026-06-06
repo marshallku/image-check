@@ -6,8 +6,9 @@
 //! version logic (see `version.rs`). Prints a table (or `--json`/`--markdown`)
 //! and signals via exit code.
 //!
-//! Exit codes: 0 = all current · 10 = some outdated · 20 = registry errors and
-//! nothing outdated · 1 = no images found · 2 = bad usage.
+//! Exit codes: 0 = all current (or nothing to check) · 10 = some outdated ·
+//! 20 = registry errors and nothing outdated · 2 = bad usage · 3 = `--replace`
+//! matched nothing.
 
 mod reference;
 mod registry;
@@ -32,6 +33,7 @@ struct Args {
     only: Option<String>,
     jobs: usize,
     ignore: Vec<String>,
+    replace: Option<(String, String)>,
 }
 
 struct Report {
@@ -62,6 +64,9 @@ OPTIONS:
     --only <SUBSTR>      Only check images whose ref contains SUBSTR
     --ignore <PREFIX>    Skip refs starting with PREFIX (repeatable; adds to defaults)
     --jobs <N>           Concurrent registry queries (default: 8)
+    --replace <OLD> <NEW> Rewrite `image:` refs exactly equal to OLD with NEW,
+                         in place, across the tree (no registry calls). Exit 0 if
+                         anything changed, 3 if nothing matched.
     -h, --help           Show this help
 ";
 
@@ -73,6 +78,7 @@ fn parse_args() -> Result<Args, String> {
     let mut markdown_out = None;
     let mut only = None;
     let mut jobs = 8usize;
+    let mut replace = None;
     let mut ignore: Vec<String> = scan::DEFAULT_IGNORE_PREFIXES
         .iter()
         .map(|s| s.to_string())
@@ -96,6 +102,11 @@ fn parse_args() -> Result<Args, String> {
                 ))
             }
             "--only" => only = Some(it.next().ok_or("--only needs a value")?),
+            "--replace" => {
+                let old = it.next().ok_or("--replace needs OLD and NEW")?;
+                let new = it.next().ok_or("--replace needs NEW")?;
+                replace = Some((old, new));
+            }
             "--ignore" => ignore.push(it.next().ok_or("--ignore needs a value")?),
             "--jobs" => {
                 jobs = it
@@ -124,7 +135,38 @@ fn parse_args() -> Result<Args, String> {
         only,
         jobs,
         ignore,
+        replace,
     })
+}
+
+/// FNV-1a hash of a string, as 8 hex chars. Deterministic across runs/platforms.
+fn short_hash(s: &str) -> String {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in s.bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{:08x}", h as u32)
+}
+
+/// A branch-safe, deterministic, **collision-free** slug for an image ref (e.g.
+/// `quay.io/argoproj/argocd:v3.3.5` -> `quay-io-argoproj-argocd-v3-3-5-<hash>`).
+/// Used to name the per-image PR branch `image-check/<slug>`. The hash suffix
+/// keeps the one-PR-per-image invariant even when two distinct refs normalize to
+/// the same readable stem.
+fn slug(image: &str) -> String {
+    let mut s = String::with_capacity(image.len());
+    let mut prev_dash = false;
+    for c in image.chars() {
+        if c.is_ascii_alphanumeric() {
+            s.push(c.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !prev_dash {
+            s.push('-');
+            prev_dash = true;
+        }
+    }
+    format!("{}-{}", s.trim_matches('-'), short_hash(image))
 }
 
 fn process(client: &registry::Client, image: &str) -> Report {
@@ -335,6 +377,8 @@ fn render_json(reports: &[Report]) -> String {
                 "bump": r.bump.to_string(),
                 "outdated": r.outdated,
                 "error": r.error,
+                "slug": slug(&r.image),
+                "latest_ref": format!("{}:{}", r.image.rsplit_once(':').map(|(n, _)| n).unwrap_or(&r.image), r.latest),
             })
         })
         .collect();
@@ -350,16 +394,44 @@ fn main() -> ExitCode {
         }
     };
 
+    // --replace is a pure local rewrite (no registry calls); handle and exit.
+    if let Some((old, new)) = &args.replace {
+        match scan::replace_in_tree(&args.root, old, new) {
+            Ok((files, total)) if total > 0 => {
+                for f in &files {
+                    println!("{}", f.display());
+                }
+                eprintln!(
+                    "replaced {total} occurrence(s) of {old} -> {new} in {} file(s)",
+                    files.len()
+                );
+                return ExitCode::SUCCESS;
+            }
+            Ok(_) => {
+                eprintln!("no occurrence of {old} found under {}", args.root.display());
+                return ExitCode::from(3);
+            }
+            Err(e) => {
+                eprintln!("error: {e}");
+                return ExitCode::from(2);
+            }
+        }
+    }
+
     let mut refs = scan::scan(&args.root, &args.ignore);
     if let Some(sub) = &args.only {
         refs.retain(|r| r.contains(sub.as_str()));
     }
     if refs.is_empty() {
+        // Not an error: a tree with only first-party / digest-pinned images (or
+        // an emptied path) legitimately has nothing to check. Fall through so we
+        // still emit an empty report (`[]`) and exit 0 — pr mode relies on this
+        // to reconcile/close stale PRs when the manifests no longer reference an
+        // outdated image.
         eprintln!(
             "no checkable third-party images found under {}",
             args.root.display()
         );
-        return ExitCode::from(1);
     }
 
     let client = registry::Client::new();
@@ -498,6 +570,27 @@ mod tests {
         assert_eq!(arr[0]["latest"], "v3.4.3");
         assert_eq!(arr[0]["outdated"], true);
         assert_eq!(arr[0]["bump"], "minor");
+        // PR-mode fields: deterministic branch slug (stem + hash) + bump target.
+        assert!(arr[0]["slug"]
+            .as_str()
+            .unwrap()
+            .starts_with("quay-io-argoproj-argocd-v3-3-5-"));
+        assert_eq!(arr[0]["latest_ref"], "quay.io/argoproj/argocd:v3.4.3");
+    }
+
+    #[test]
+    fn slug_is_branch_safe_deterministic_and_collision_free() {
+        assert!(
+            slug("quay.io/argoproj/argocd:v3.3.5").starts_with("quay-io-argoproj-argocd-v3-3-5-")
+        );
+        assert!(slug("postgres:16-alpine").starts_with("postgres-16-alpine-"));
+        // deterministic across calls
+        assert_eq!(slug("postgres:16-alpine"), slug("postgres:16-alpine"));
+        // no leading/trailing/double dashes anywhere
+        let s = slug("redis:7-alpine");
+        assert!(!s.starts_with('-') && !s.ends_with('-') && !s.contains("--"));
+        // refs with the same readable stem must NOT collide (hash disambiguates)
+        assert_ne!(slug("a.b/c:1"), slug("a-b/c:1"));
     }
 
     #[test]

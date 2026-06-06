@@ -1,0 +1,6 @@
+# A near-current image, used by the pr-dogfood e2e to drive the stale-PR-close
+# path: scanning this dir yields no (or unrelated) outdated images, so any open
+# image-check PRs from the main fixtures get reconciled (closed).
+services:
+  cadvisor:
+    image: gcr.io/cadvisor/cadvisor:v0.55.1

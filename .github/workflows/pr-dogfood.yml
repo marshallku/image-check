@@ -1,0 +1,38 @@
+name: pr-dogfood
+
+# Manual end-to-end test for `mode: pr`: open / update / close bump PRs against
+# this repo's own fixtures. workflow_dispatch ONLY — never scheduled, since the
+# fixtures are intentionally pinned to old tags and a schedule would keep
+# reopening the same PRs.
+
+on:
+  workflow_dispatch:
+    inputs:
+      path:
+        description: "Directory to scan (use tests/fixtures-current to drive stale-close)"
+        default: tests/fixtures
+      max-prs:
+        description: "Cap on new PRs (0 = unlimited)"
+        default: "0"
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  pr:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - id: ic
+        uses: marshallku/image-check@v1
+        with:
+          mode: pr
+          path: ${{ inputs.path }}
+          max-prs: ${{ inputs.max-prs }}
+      - run: |
+          echo "created=${{ steps.ic.outputs.prs-created }}"
+          echo "updated=${{ steps.ic.outputs.prs-updated }}"
+          echo "closed=${{ steps.ic.outputs.prs-closed }}"
