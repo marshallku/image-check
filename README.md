@@ -139,6 +139,10 @@ jobs:
 
 **Caveats**
 
+- **Let Actions open PRs**: enable _Settings → Actions → General → "Allow GitHub
+  Actions to create and approve pull requests"_ (off by default), or pass a
+  `token` that can — otherwise `gh pr create` fails with _"GitHub Actions is not
+  permitted to create or approve pull requests"_.
 - **CI on the bump PRs**: PRs opened with the default `GITHUB_TOKEN` do **not**
   trigger other workflows (GitHub's anti-recursion rule). If you want your
   `on: pull_request` checks to run on these PRs, pass a **PAT or GitHub App
