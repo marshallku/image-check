@@ -9,7 +9,7 @@ spec:
         - name: argocd
           image: quay.io/argoproj/argocd:v3.3.5
         - name: db
-          image: postgres:16-alpine
+          image: postgres:18-alpine
         - name: cache
           image: "redis:7-alpine"
         # first-party CI-deployed image — must be ignored by the scanner
