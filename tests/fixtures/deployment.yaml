@@ -7,7 +7,7 @@ spec:
     spec:
       containers:
         - name: argocd
-          image: quay.io/argoproj/argocd:v3.3.5
+          image: quay.io/argoproj/argocd:v3.4.3
         - name: db
           image: postgres:16-alpine
         - name: cache
